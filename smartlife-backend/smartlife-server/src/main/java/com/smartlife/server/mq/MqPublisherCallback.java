@@ -5,6 +5,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.amqp.core.ReturnedMessage;
 import org.springframework.amqp.rabbit.connection.CorrelationData;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Component;
 
 /**
@@ -16,7 +17,7 @@ public class MqPublisherCallback implements RabbitTemplate.ConfirmCallback, Rabb
     private static final Logger log = LoggerFactory.getLogger(MqPublisherCallback.class);
 
     @Override
-    public void confirm(CorrelationData correlationData, boolean ack, String cause) {
+    public void confirm(@Nullable CorrelationData correlationData, boolean ack, @Nullable String cause) {
         if (ack) {
             log.debug("broker 已确认消息：id={}", correlationData == null ? "null" : correlationData.getId());
         } else {
