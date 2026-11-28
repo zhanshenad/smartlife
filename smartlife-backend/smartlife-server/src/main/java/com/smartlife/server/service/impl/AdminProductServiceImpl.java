@@ -7,6 +7,7 @@ import com.smartlife.common.exception.BusinessException;
 import com.smartlife.pojo.entity.Dish;
 import com.smartlife.pojo.entity.Setmeal;
 import com.smartlife.pojo.entity.Voucher;
+import com.smartlife.server.cache.SeckillVoucherCache;
 import com.smartlife.server.service.AuditRecorder;
 import com.smartlife.server.service.IAdminProductService;
 import com.smartlife.server.service.IDishService;
@@ -15,6 +16,8 @@ import com.smartlife.server.service.IVoucherService;
 import com.smartlife.server.util.CacheClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.util.Map;
 
@@ -30,15 +33,17 @@ public class AdminProductServiceImpl implements IAdminProductService {
     private final IVoucherService voucherService;
     private final AuditRecorder auditRecorder;
     private final CacheClient cacheClient;
+    private final SeckillVoucherCache seckillVoucherCache;
 
     public AdminProductServiceImpl(IDishService dishService, ISetmealService setmealService,
                                    IVoucherService voucherService, AuditRecorder auditRecorder,
-                                   CacheClient cacheClient) {
+                                   CacheClient cacheClient, SeckillVoucherCache seckillVoucherCache) {
         this.dishService = dishService;
         this.setmealService = setmealService;
         this.voucherService = voucherService;
         this.auditRecorder = auditRecorder;
         this.cacheClient = cacheClient;
+        this.seckillVoucherCache = seckillVoucherCache;
     }
 
     @Override
@@ -87,6 +92,17 @@ public class AdminProductServiceImpl implements IAdminProductService {
                 .eq(Voucher::getId, voucherId)
                 .set(Voucher::getStatus, status)
                 .update();
+        // 提交后再失效，避免并发请求在事务未提交时把旧状态回填进缓存
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    seckillVoucherCache.invalidate(voucherId);
+                }
+            });
+        } else {
+            seckillVoucherCache.invalidate(voucherId);
+        }
         // 券的上下架只改状态不动 Redis：下架后领取入口被 ON_SHELF 校验挡住，已领的券仍可核销
         auditRecorder.record(voucherAction(status), AuditConstants.TARGET_VOUCHER, voucherId,
                 Map.of("from", voucher.getStatus(), "to", status));

@@ -90,6 +90,30 @@ smartlife:
   order:
     # 演示/压测时改成 1，不然等 15 分钟太煎熬（§5.2.6）
     timeout-minutes: 15
+  seckill:
+    # true 走 Lua 预检 + WAL + MQ 异步（主方案）；false 切 Redisson 锁同步对照组
+    lua-enabled: ${SMARTLIFE_SECKILL_LUA_ENABLED:true}
+    stream:
+      # WAL 中继开关：测试环境必须关掉，避免后台线程与用例抢数据
+      relay-enabled: ${SMARTLIFE_SECKILL_STREAM_RELAY_ENABLED:true}
+      batch-size: 16
+      # 无消息时阻塞时长，决定中继的空转频率
+      block-millis: 1000
+      confirm-timeout-seconds: 3
+      # 超过这个时长仍未确认的条目由补偿任务抢回重投
+      reclaim-idle-seconds: 60
+      reclaim-interval-millis: 60000
+  rate-limit:
+    # 秒杀入口两级令牌桶（§5.2.11）。压测做对照时关掉，或把 global 调大避免误伤
+    enabled: ${SMARTLIFE_RATE_LIMIT_ENABLED:true}
+    user:
+      # 单个用户瞬时最多 5 次、长期平均 2 次/秒
+      capacity: ${SMARTLIFE_RATE_LIMIT_USER_CAPACITY:5}
+      refill-per-second: ${SMARTLIFE_RATE_LIMIT_USER_RATE:2}
+    global:
+      # 服务总量：瞬时 1000、平均 600 次/秒
+      capacity: ${SMARTLIFE_RATE_LIMIT_GLOBAL_CAPACITY:1000}
+      refill-per-second: ${SMARTLIFE_RATE_LIMIT_GLOBAL_RATE:600}
   oss:
     # 假值占位，真值在 application-local.yml（gitignore）或环境变量里
     endpoint: ${SMARTLIFE_OSS_ENDPOINT:https://oss-cn-hangzhou.aliyuncs.com}

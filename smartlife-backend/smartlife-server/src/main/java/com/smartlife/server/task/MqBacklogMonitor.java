@@ -26,9 +26,10 @@ public class MqBacklogMonitor {
             MQConstants.SECKILL_ORDER_QUEUE,
             MQConstants.ORDER_TIMEOUT_QUEUE);
 
-    /** 死信队列是链路终点，只要有消息就值得知道 */
+    /** 死信与人工兜底队列只要有消息就值得知道 */
     private static final List<String> DEAD_LETTER_QUEUES = List.of(
-            MQConstants.SECKILL_DEAD_QUEUE);
+            MQConstants.SECKILL_DEAD_QUEUE,
+            MQConstants.SECKILL_PARK_QUEUE);
 
     private final RabbitTemplate rabbitTemplate;
 

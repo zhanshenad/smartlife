@@ -21,6 +21,11 @@ public class MQConstants {
     public static final String SECKILL_DEAD_QUEUE = "seckill.dead.queue.v1";
     public static final String SECKILL_DEAD_ROUTING_KEY = "seckill.dead";
 
+    /** 人工兜底队列：死信第二次落库仍失败时转这里，不挂消费者，等人工核对补单 */
+    public static final String SECKILL_PARK_EXCHANGE = "seckill.park.exchange";
+    public static final String SECKILL_PARK_QUEUE = "seckill.park.queue.v1";
+    public static final String SECKILL_PARK_ROUTING_KEY = "seckill.park";
+
     // ==================== 订单超时取消 ====================
 
     public static final String ORDER_EXCHANGE = "order.exchange";

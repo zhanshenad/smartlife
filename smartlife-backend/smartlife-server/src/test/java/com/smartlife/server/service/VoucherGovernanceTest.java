@@ -11,6 +11,7 @@ import com.smartlife.pojo.dto.VoucherDTO;
 import com.smartlife.pojo.entity.SeckillVoucher;
 import com.smartlife.pojo.entity.Voucher;
 import com.smartlife.pojo.entity.VoucherOrder;
+import com.smartlife.server.cache.SeckillVoucherCache;
 import com.smartlife.server.mapper.SeckillVoucherMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
@@ -53,6 +54,8 @@ class VoucherGovernanceTest {
     private RedisIdWorker idWorker;
     @Autowired
     private StringRedisTemplate redis;
+    @Autowired
+    private SeckillVoucherCache seckillVoucherCache;
 
     private Voucher created;
 
@@ -148,6 +151,38 @@ class VoucherGovernanceTest {
         BusinessException e = assertThrows(BusinessException.class,
                 () -> voucherOrderService.grabVoucher(v.getId()));
         assertTrue(e.getMessage().contains("下架"));
+    }
+
+    @Test
+    @Transactional
+    @DisplayName("秒杀券下架：本地缓存立即失效，不等 5 秒过期")
+    void offShelfInvalidatesSeckillCache() {
+        loginAsMerchant();
+        Voucher v = new Voucher();
+        v.setShopId(SHOP_ID);
+        v.setTitle("缓存失效测试秒杀券");
+        v.setThreshold(0);
+        v.setActualValue(500);
+        v.setType(StatusConstants.VoucherType.SECKILL);
+        v.setStatus(StatusConstants.Voucher.ON_SHELF);
+        voucherService.save(v);
+        created = v;
+        SeckillVoucher sv = new SeckillVoucher();
+        sv.setVoucherId(v.getId());
+        sv.setStock(10);
+        sv.setBeginTime(LocalDateTime.now().minusMinutes(5));
+        sv.setEndTime(LocalDateTime.now().plusHours(2));
+        seckillVoucherMapper.insert(sv);
+
+        // 先把它读进缓存
+        assertEquals(StatusConstants.Voucher.ON_SHELF,
+                seckillVoucherCache.get(v.getId()).voucher().getStatus());
+
+        voucherService.startStop(v.getId(), StatusConstants.Voucher.OFF_SHELF);
+
+        assertEquals(StatusConstants.Voucher.OFF_SHELF,
+                seckillVoucherCache.get(v.getId()).voucher().getStatus(),
+                "下架后缓存应被主动失效");
     }
 
     @Test

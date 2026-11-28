@@ -16,17 +16,17 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import org.springframework.amqp.rabbit.connection.CorrelationData;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.data.domain.Range;
+import org.springframework.data.redis.connection.stream.MapRecord;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -34,15 +34,11 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.verify;
 
 /**
  * 领券两条链路：普通券同步领取（含 Set 回滚）、秒杀 Lua 预检与消费者落库（含漂移回补）。
- * RabbitTemplate 打桩：测试上下文连的是真 broker，成功路径不能把消息真发出去。
- * DB 改动由事务回滚；Redis 的 Set/stock 副作用在 AfterEach 手工清。
+ * 秒杀入口不再直接发 MQ，改由 Lua 写 WAL，这里断言流里的条目；中继本身由 SeckillStreamRelayTest 覆盖。
+ * DB 改动由事务回滚；Redis 的 Set/stock/流副作用在用例前后手工清。
  */
 @SpringBootTest
 @Transactional
@@ -64,23 +60,17 @@ class VoucherOrderServiceImplTest {
     @Autowired
     private StringRedisTemplate redis;
 
-    @MockBean
-    private RabbitTemplate rabbitTemplate;
-
-    /** mock 的 convertAndSend 不会完成 future，不打桩会等满 3 秒超时；这里模拟 broker 回 ack */
+    /** 每个用例从满桶、空流开始：满桶避免同用户多次调用被限流误伤，空流让 WAL 断言无残留 */
     @BeforeEach
-    void stubPublisherConfirm() {
-        doAnswer(invocation -> {
-            CorrelationData correlationData = invocation.getArgument(3);
-            correlationData.getFuture().complete(new CorrelationData.Confirm(true, null));
-            return null;
-        }).when(rabbitTemplate).convertAndSend(anyString(), anyString(),
-                any(SeckillMessage.class), any(CorrelationData.class));
+    void resetRedisState() {
+        redis.delete(RedisConstants.RATE_LIMIT_USER_KEY + USER_ID);
+        redis.delete(RedisConstants.SECKILL_STREAM_KEY);
     }
 
     @AfterEach
     void cleanUp() {
         BaseContext.remove();
+        redis.delete(RedisConstants.SECKILL_STREAM_KEY);
     }
 
     private void loginAsUser() {
@@ -237,7 +227,7 @@ class VoucherOrderServiceImplTest {
     // ==================== 秒杀预检 ====================
 
     @Test
-    @DisplayName("秒杀成功：Redis 扣减 + 登记用户 + 发 MQ")
+    @DisplayName("秒杀成功：Redis 扣减 + 登记用户 + 写 WAL")
     void seckillPasses() {
         loginAsUser();
         Voucher v = newSeckillVoucher(10, 10,
@@ -248,8 +238,27 @@ class VoucherOrderServiceImplTest {
         assertEquals("9", redis.opsForValue().get(RedisConstants.SECKILL_STOCK_KEY + v.getId()));
         assertTrue(Boolean.TRUE.equals(redis.opsForSet().isMember(
                 RedisConstants.SECKILL_ORDER_KEY + v.getId(), USER_ID.toString())));
-        verify(rabbitTemplate).convertAndSend(anyString(), anyString(),
-                any(SeckillMessage.class), any(CorrelationData.class));
+
+        // 扣库存与写 WAL 在同一脚本里完成，MQ 投递交给中继
+        List<MapRecord<String, Object, Object>> wal = redis.opsForStream().range(
+                RedisConstants.SECKILL_STREAM_KEY, Range.unbounded());
+        assertEquals(1, wal.size());
+        assertEquals(String.valueOf(orderId), wal.get(0).getValue().get("orderId"));
+        assertEquals(String.valueOf(USER_ID), wal.get(0).getValue().get("userId"));
+        assertEquals(String.valueOf(v.getId()), wal.get(0).getValue().get("voucherId"));
+    }
+
+    @Test
+    @DisplayName("秒杀被拒：不写 WAL")
+    void seckillRejectedWritesNoWal() {
+        loginAsUser();
+        Voucher v = newSeckillVoucher(0, 0,
+                LocalDateTime.now().minusMinutes(10), LocalDateTime.now().plusHours(2));
+
+        assertThrows(BusinessException.class, () -> voucherOrderService.seckillVoucher(v.getId()));
+
+        assertFalse(Boolean.TRUE.equals(redis.hasKey(RedisConstants.SECKILL_STREAM_KEY)),
+                "被拒的请求不应写 WAL");
     }
 
     @Test
@@ -285,6 +294,21 @@ class VoucherOrderServiceImplTest {
         BusinessException e = assertThrows(BusinessException.class,
                 () -> voucherOrderService.seckillVoucher(v.getId()));
         assertTrue(e.getMessage().contains("抢光"));
+    }
+
+    @Test
+    @DisplayName("入口限流：用户桶取空直接拒绝，不碰库存与脚本")
+    void seckillRejectsWhenUserRateLimited() {
+        loginAsUser();
+        Voucher v = newSeckillVoucher(10, 10,
+                LocalDateTime.now().minusMinutes(10), LocalDateTime.now().plusHours(2));
+        redis.opsForHash().putAll(RedisConstants.RATE_LIMIT_USER_KEY + USER_ID,
+                Map.of("tokens", "0", "ts", String.valueOf(System.currentTimeMillis())));
+
+        BusinessException e = assertThrows(BusinessException.class,
+                () -> voucherOrderService.seckillVoucher(v.getId()));
+        assertTrue(e.getMessage().contains("过于频繁"));
+        assertEquals("10", redis.opsForValue().get(RedisConstants.SECKILL_STOCK_KEY + v.getId()));
     }
 
     // ==================== 消费者落库 ====================

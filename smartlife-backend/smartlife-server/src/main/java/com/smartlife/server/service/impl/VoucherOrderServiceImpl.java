@@ -1,7 +1,6 @@
 package com.smartlife.server.service.impl;
 
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
-import com.smartlife.common.constant.MQConstants;
 import com.smartlife.common.constant.RedisConstants;
 import com.smartlife.common.constant.StatusConstants;
 import com.smartlife.common.context.BaseContext;
@@ -12,17 +11,16 @@ import com.smartlife.pojo.entity.SeckillVoucher;
 import com.smartlife.pojo.entity.Voucher;
 import com.smartlife.pojo.entity.VoucherOrder;
 import com.smartlife.pojo.vo.VoucherOrderVO;
+import com.smartlife.server.cache.SeckillVoucherCache;
 import com.smartlife.server.mapper.SeckillVoucherMapper;
 import com.smartlife.server.mapper.VoucherOrderMapper;
-import com.smartlife.server.mq.SeckillSlotRefund;
 import com.smartlife.server.service.IShopService;
 import com.smartlife.server.service.IVoucherOrderService;
 import com.smartlife.server.service.IVoucherService;
+import com.smartlife.server.util.SeckillRateLimiter;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
-import org.springframework.amqp.rabbit.connection.CorrelationData;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -54,9 +52,6 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     /** 秒杀预检脚本。正文见 resources/lua/seckill.lua */
     private static final DefaultRedisScript<Long> SECKILL_SCRIPT;
 
-    /** 等待 broker 确认的超时秒数。超时属于"消息状态未知"，见 seckillWithLua 的分支说明 */
-    private static final long MQ_CONFIRM_TIMEOUT_SECONDS = 3L;
-
     static {
         GRAB_SCRIPT = new DefaultRedisScript<>();
         GRAB_SCRIPT.setLocation(new ClassPathResource("lua/grab.lua"));
@@ -72,24 +67,24 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     private final SeckillVoucherMapper seckillVoucherMapper;
     private final RedisIdWorker idWorker;
     private final TransactionTemplate transactionTemplate;
-    private final RabbitTemplate rabbitTemplate;
     private final RedissonClient redissonClient;
-    private final SeckillSlotRefund seckillSlotRefund;
+    private final SeckillRateLimiter seckillRateLimiter;
+    private final SeckillVoucherCache seckillVoucherCache;
 
     public VoucherOrderServiceImpl(StringRedisTemplate redis, IVoucherService voucherService,
                                    IShopService shopService, SeckillVoucherMapper seckillVoucherMapper,
                                    RedisIdWorker idWorker, TransactionTemplate transactionTemplate,
-                                   RabbitTemplate rabbitTemplate, RedissonClient redissonClient,
-                                   SeckillSlotRefund seckillSlotRefund) {
+                                   RedissonClient redissonClient, SeckillRateLimiter seckillRateLimiter,
+                                   SeckillVoucherCache seckillVoucherCache) {
         this.redis = redis;
         this.voucherService = voucherService;
         this.shopService = shopService;
         this.seckillVoucherMapper = seckillVoucherMapper;
         this.idWorker = idWorker;
         this.transactionTemplate = transactionTemplate;
-        this.rabbitTemplate = rabbitTemplate;
         this.redissonClient = redissonClient;
-        this.seckillSlotRefund = seckillSlotRefund;
+        this.seckillRateLimiter = seckillRateLimiter;
+        this.seckillVoucherCache = seckillVoucherCache;
     }
 
     // ==================== 普通券：同步链路（§5.2.5） ====================
@@ -145,60 +140,33 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
 
     @Override
     public Long seckillVoucher(Long voucherId) {
+        Long userId = BaseContext.require().getId();
+        // 限流放在两条链路共同入口：被拒的请求不碰 DB、不碰秒杀脚本
+        SeckillRateLimiter.Result limited = seckillRateLimiter.tryAcquire(userId);
+        if (limited == SeckillRateLimiter.Result.USER_LIMITED) {
+            throw new BusinessException("操作过于频繁，请稍后重试");
+        }
+        if (limited == SeckillRateLimiter.Result.GLOBAL_LIMITED) {
+            throw new BusinessException("当前抢购人数过多，请稍后重试");
+        }
         return luaEnabled ? seckillWithLua(voucherId) : seckillWithLock(voucherId);
     }
 
     private Long seckillWithLua(Long voucherId) {
         Long userId = BaseContext.require().getId();
-        requireOnShelfVoucher(voucherId);
-        SeckillVoucher sv = seckillVoucherMapper.selectById(voucherId);
-        if (sv == null) {
-            throw new BusinessException("该券不是秒杀券");
-        }
+        SeckillVoucher sv = requireSeckillVoucher(voucherId);
 
         // orderId 先于 Lua 生成：消息体里带上它，消费者落库直接用作主键（幂等判重依据）
         long orderId = idWorker.nextId(RedisConstants.VOUCHER_ORDER_ID_KEY);
-        Long r = redis.execute(SECKILL_SCRIPT, List.of(),
+        Long r = redis.execute(SECKILL_SCRIPT, List.of(RedisConstants.SECKILL_STREAM_KEY),
                 voucherId.toString(), userId.toString(),
                 String.valueOf(System.currentTimeMillis()),
-                toEpochMillis(sv.getBeginTime()), toEpochMillis(sv.getEndTime()));
+                toEpochMillis(sv.getBeginTime()), toEpochMillis(sv.getEndTime()),
+                String.valueOf(orderId));
         if (r == null || r != StatusConstants.SeckillCode.SUCCESS) {
             throw new BusinessException(seckillFailMessage(r));
         }
-
-        // 带 CorrelationData 发送并同步等 broker 确认，避免"库存已扣、消息没进队列"卡死用户
-        CorrelationData correlationData = new CorrelationData(String.valueOf(orderId));
-        rabbitTemplate.convertAndSend(MQConstants.SECKILL_EXCHANGE, MQConstants.SECKILL_ORDER_ROUTING_KEY,
-                new SeckillMessage(userId, voucherId, orderId), correlationData);
-
-        boolean delivered = false;
-        try {
-            CorrelationData.Confirm confirm =
-                    correlationData.getFuture().get(MQ_CONFIRM_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-            // getReturned() 能同步读到，依赖 RabbitMQ「basic.return 先于 basic.ack」的顺序保证：
-            // 路由不到队列时 broker 仍会回 ack，只能靠 returned 是否为 null 区分
-            delivered = confirm.isAck() && correlationData.getReturned() == null;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            log.error("等待 broker 确认被中断，消息状态未知，需人工核对：orderId={}", orderId, e);
-            throw new BusinessException("系统繁忙，请稍后重试");
-        } catch (Exception e) {
-            // 超时：消息可能其实已投递、消费者会照常建单，这时补偿就等于超卖，所以只报不动
-            log.error("等待 broker 确认失败，消息状态未知（可能已投递），不补偿以免超卖，需人工核对：orderId={}",
-                    orderId, e);
-            throw new BusinessException("系统繁忙，请稍后重试");
-        }
-
-        if (!delivered) {
-            // 明确 nack 或路由失败：消息确定没进队列，不会产生订单，把预扣的名额还回去让用户能重试
-            seckillSlotRefund.refund(voucherId, userId);
-            log.error("秒杀消息未投递成功，已回补名额：orderId={}, voucherId={}, userId={}",
-                    orderId, voucherId, userId);
-            throw new BusinessException("系统繁忙，请稍后重试");
-        }
-        // 两条边界：不做 Outbox（那堵的是"Lua 成功后、发送之前进程崩溃"，与此处不重叠，属演进项）；
-        // 消费者侧不动（手动 ACK 加三重幂等防线已完备）
-        // 返回时订单尚未落库——这就是异步链路"快"的来源（§5.2.9）
+        // 扣库存、记资格、写 WAL 在脚本里原子完成；投递由中继异步接管，返回时订单尚未落库
         return orderId;
     }
 
@@ -209,11 +177,7 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
      */
     private Long seckillWithLock(Long voucherId) {
         Long userId = BaseContext.require().getId();
-        requireOnShelfVoucher(voucherId);
-        SeckillVoucher sv = seckillVoucherMapper.selectById(voucherId);
-        if (sv == null) {
-            throw new BusinessException("该券不是秒杀券");
-        }
+        SeckillVoucher sv = requireSeckillVoucher(voucherId);
         long now = System.currentTimeMillis();
         if (now < sv.getBeginTime().atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()) {
             throw new BusinessException("秒杀尚未开始");
@@ -383,6 +347,23 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
             throw new BusinessException("该券已下架");
         }
         return voucher;
+    }
+
+    /** 秒杀券校验走本地缓存：命中时零 DB 查询，状态与时间窗的最长短暂由缓存 TTL 决定 */
+    private SeckillVoucher requireSeckillVoucher(Long voucherId) {
+        SeckillVoucherCache.Snapshot snapshot = seckillVoucherCache.get(voucherId);
+        Voucher voucher = snapshot.voucher();
+        if (voucher == null) {
+            throw new BusinessException("券不存在");
+        }
+        if (voucher.getStatus() == null || voucher.getStatus() != StatusConstants.Voucher.ON_SHELF) {
+            throw new BusinessException("该券已下架");
+        }
+        SeckillVoucher sv = snapshot.seckillVoucher();
+        if (sv == null) {
+            throw new BusinessException("该券不是秒杀券");
+        }
+        return sv;
     }
 
     private String toEpochMillis(java.time.LocalDateTime time) {

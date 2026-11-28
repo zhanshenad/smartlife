@@ -67,6 +67,12 @@
             <artifactId>redisson</artifactId>
         </dependency>
 
+        <!-- 秒杀券元数据本地缓存，版本由 spring-boot-dependencies 管理 -->
+        <dependency>
+            <groupId>com.github.ben-manes.caffeine</groupId>
+            <artifactId>caffeine</artifactId>
+        </dependency>
+
         <dependency>
             <groupId>com.github.xiaoymin</groupId>
             <artifactId>knife4j-openapi3-jakarta-spring-boot-starter</artifactId>
@@ -111,7 +117,7 @@
                     <!-- MOCK 测试环境没有 WebSocket 容器，关闭端点注册；
                          本机跑着真 RabbitMQ，监听器容器不自启，防止消费历史消息污染测试库
                          （真实启动均不受影响） -->
-                    <argLine>-Dsmartlife.ws.enabled=false -Dspring.rabbitmq.listener.simple.auto-startup=false</argLine>
+                    <argLine>-Dsmartlife.ws.enabled=false -Dspring.rabbitmq.listener.simple.auto-startup=false -Dsmartlife.seckill.stream.relay-enabled=false</argLine>
                 </configuration>
             </plugin>
         </plugins>

@@ -122,4 +122,14 @@ public class StatusConstants {
         public static final long NOT_STARTED = 3L;
         public static final long ENDED = 4L;
     }
+
+    /** 令牌桶判定结果，与 rate_limit.lua 返回值一一对应 */
+    public static class RateLimitCode {
+        private RateLimitCode() {
+        }
+
+        public static final long USER_LIMITED = 0L;
+        public static final long PASSED = 1L;
+        public static final long GLOBAL_LIMITED = -1L;
+    }
 }

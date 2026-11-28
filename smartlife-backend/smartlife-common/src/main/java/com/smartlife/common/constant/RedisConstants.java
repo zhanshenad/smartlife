@@ -53,6 +53,23 @@ public class RedisConstants {
     /** 秒杀对照组（SECKILL_LUA_ENABLED=false）的一人一单锁，按用户加锁 */
     public static final String SECKILL_LOCK_KEY = "lock:seckill:order:";
 
+    /** 秒杀入口令牌桶：用户维度，防脚本刷与重复点击 */
+    public static final String RATE_LIMIT_USER_KEY = "rate:seckill:user:";
+
+    /** 秒杀入口令牌桶：全局维度，保护服务总容量 */
+    public static final String RATE_LIMIT_GLOBAL_KEY = "rate:seckill:global";
+
+    /** 令牌桶 key 的兜底过期时间，避免长期不活跃的 key 堆积 */
+    public static final long RATE_LIMIT_TTL_SECONDS = 3600L;
+
+    // ==================== 秒杀 WAL（§5.2.8） ====================
+
+    /** 秒杀资格 WAL 流：Lua 里与扣库存同一脚本写入，中继消费后投 MQ */
+    public static final String SECKILL_STREAM_KEY = "seckill:stream";
+
+    /** WAL 消费者组，组内是后台中继消费者 */
+    public static final String SECKILL_STREAM_GROUP = "seckill-stream-relay";
+
     // ==================== 防重复提交（§5.2.7 ⑤） ====================
 
     /** 下单防重复提交 token，按用户。秒杀有 Lua 挡重，普通下单没有，双击会各插一单 */

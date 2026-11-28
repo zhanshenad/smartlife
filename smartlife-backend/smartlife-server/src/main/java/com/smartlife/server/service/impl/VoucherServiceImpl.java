@@ -10,6 +10,7 @@ import com.smartlife.pojo.entity.SeckillVoucher;
 import com.smartlife.pojo.entity.Voucher;
 import com.smartlife.pojo.entity.VoucherOrder;
 import com.smartlife.pojo.vo.VoucherVO;
+import com.smartlife.server.cache.SeckillVoucherCache;
 import com.smartlife.server.mapper.SeckillVoucherMapper;
 import com.smartlife.server.mapper.VoucherMapper;
 import com.smartlife.server.mapper.VoucherOrderMapper;
@@ -36,13 +37,16 @@ public class VoucherServiceImpl extends ServiceImpl<VoucherMapper, Voucher> impl
     private final SeckillVoucherMapper seckillVoucherMapper;
     private final VoucherOrderMapper voucherOrderMapper;
     private final StringRedisTemplate stringRedisTemplate;
+    private final SeckillVoucherCache seckillVoucherCache;
 
     public VoucherServiceImpl(IShopService shopService, SeckillVoucherMapper seckillVoucherMapper,
-                              VoucherOrderMapper voucherOrderMapper, StringRedisTemplate stringRedisTemplate) {
+                              VoucherOrderMapper voucherOrderMapper, StringRedisTemplate stringRedisTemplate,
+                              SeckillVoucherCache seckillVoucherCache) {
         this.shopService = shopService;
         this.seckillVoucherMapper = seckillVoucherMapper;
         this.voucherOrderMapper = voucherOrderMapper;
         this.stringRedisTemplate = stringRedisTemplate;
+        this.seckillVoucherCache = seckillVoucherCache;
     }
 
     @Override
@@ -109,6 +113,8 @@ public class VoucherServiceImpl extends ServiceImpl<VoucherMapper, Voucher> impl
         }
         requireMyVoucher(id);
         lambdaUpdate().eq(Voucher::getId, id).set(Voucher::getStatus, status).update();
+        // 下架后秒杀入口要立刻拒绝，不能等缓存 5 秒自然过期
+        seckillVoucherCache.invalidate(id);
     }
 
     @Override
@@ -131,6 +137,7 @@ public class VoucherServiceImpl extends ServiceImpl<VoucherMapper, Voucher> impl
                 stringRedisTemplate.delete(RedisConstants.SECKILL_STOCK_KEY + id);
                 stringRedisTemplate.delete(RedisConstants.SECKILL_ORDER_KEY + id);
                 stringRedisTemplate.delete(RedisConstants.VOUCHER_ORDER_KEY + id);
+                seckillVoucherCache.invalidate(id);
             }
         });
     }

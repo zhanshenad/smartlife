@@ -58,6 +58,12 @@ class SeckillLockComparisonTest {
     @MockBean
     private RabbitTemplate rabbitTemplate;
 
+    /** 每个用例从满桶开始，避免同用户多次调用被限流误伤 */
+    @BeforeEach
+    void resetRateLimit() {
+        redis.delete(RedisConstants.RATE_LIMIT_USER_KEY + USER_ID);
+    }
+
     /** 本类走同步链路不发消息，打桩只为与异步链路测试保持一致，顺带覆盖误发的情况 */
     @BeforeEach
     void stubPublisherConfirm() {

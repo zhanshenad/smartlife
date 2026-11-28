@@ -86,6 +86,23 @@ public class RabbitConfig {
                 .to(seckillDeadExchange()).with(MQConstants.SECKILL_DEAD_ROUTING_KEY);
     }
 
+    /** 人工兜底：死信重试仍失败的消息转到这里，不挂消费者，只能由人工核对补单 */
+    @Bean
+    public DirectExchange seckillParkExchange() {
+        return new DirectExchange(MQConstants.SECKILL_PARK_EXCHANGE);
+    }
+
+    @Bean
+    public Queue seckillParkQueue() {
+        return QueueBuilder.durable(MQConstants.SECKILL_PARK_QUEUE).build();
+    }
+
+    @Bean
+    public Binding seckillParkBinding() {
+        return BindingBuilder.bind(seckillParkQueue())
+                .to(seckillParkExchange()).with(MQConstants.SECKILL_PARK_ROUTING_KEY);
+    }
+
     // ==================== 订单超时：延迟队列（TTL + DLX） ====================
 
     @Bean
