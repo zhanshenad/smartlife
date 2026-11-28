@@ -96,6 +96,7 @@ class SeckillRateLimiterTest {
     }
 
     @Test
+    @SuppressWarnings({"unchecked", "rawtypes"})
     @DisplayName("Redis 异常：放行，不让限流器故障阻断入口")
     void failsOpenOnRedisError() {
         StringRedisTemplate broken = mock(StringRedisTemplate.class);

@@ -242,6 +242,7 @@ class VoucherOrderServiceImplTest {
         // 扣库存与写 WAL 在同一脚本里完成，MQ 投递交给中继
         List<MapRecord<String, Object, Object>> wal = redis.opsForStream().range(
                 RedisConstants.SECKILL_STREAM_KEY, Range.unbounded());
+        assertNotNull(wal);
         assertEquals(1, wal.size());
         assertEquals(String.valueOf(orderId), wal.get(0).getValue().get("orderId"));
         assertEquals(String.valueOf(USER_ID), wal.get(0).getValue().get("userId"));

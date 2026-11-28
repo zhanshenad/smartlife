@@ -169,6 +169,7 @@ public class SeckillStreamRelay {
         }
     }
 
+    @SuppressWarnings({"unchecked", "varargs"})
     private List<MapRecord<String, Object, Object>> doRead() {
         return redis.opsForStream().read(
                 Consumer.from(GROUP, consumerName),
@@ -182,9 +183,6 @@ public class SeckillStreamRelay {
         Duration idle = Duration.ofSeconds(properties.getReclaimIdleSeconds());
         PendingMessages pending = redis.opsForStream().pending(
                 STREAM_KEY, GROUP, Range.unbounded(), properties.getBatchSize());
-        if (pending == null) {
-            return 0;
-        }
         List<RecordId> ids = new ArrayList<>();
         for (PendingMessage message : pending) {
             if (message.getElapsedTimeSinceLastDelivery().compareTo(idle) >= 0) {
