@@ -248,7 +248,9 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Orders> implement
     public void cancel(Long orderId) {
         Orders order = requireMyOrder(orderId);
         requireStatus(order, StatusConstants.Order.PENDING_PAYMENT, "仅待支付订单可取消");
-        cancelInternal(order, "用户取消");
+        if (!cancelInternal(order, "用户取消")) {
+            throw new BusinessException("订单状态已变化，请刷新后重试");
+        }
     }
 
     @Override
@@ -260,11 +262,9 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Orders> implement
                 || order.getStatus() != StatusConstants.Order.PENDING_PAYMENT) {
             return;
         }
-        try {
-            cancelInternal(order, "超时未支付，系统自动取消");
-        } catch (BusinessException e) {
+        if (!cancelInternal(order, "超时未支付，系统自动取消")) {
             // 检查通过后恰被并发支付/取消，CAS 让位：正常竞态，不该按消费失败处理
-            log.info("超时取消让位（订单状态已被并发流转）：orderId={}, {}", orderId, e.getMessage());
+            log.info("超时取消让位（订单状态已被并发流转）：orderId={}", orderId);
         }
     }
 
@@ -320,13 +320,12 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Orders> implement
     public void reject(Long orderId, String reason) {
         Orders order = requireShopOrder(orderId);
         requireStatus(order, StatusConstants.Order.TO_BE_CONFIRMED, "仅待接单订单可拒单");
-        restoreStock(orderId);
-        voucherOrderService.restore(order.getVoucherOrderId());
         casTransition(orderId, StatusConstants.Order.TO_BE_CONFIRMED, upd -> upd
                 .set(Orders::getStatus, StatusConstants.Order.CANCELLED)
                 .set(Orders::getPayStatus, StatusConstants.Pay.REFUND)
                 .set(Orders::getRejectionReason, reason == null || reason.isBlank() ? "商家拒单" : reason)
                 .set(Orders::getCancelTime, LocalDateTime.now()));
+        restoreAfterCancel(order);
     }
 
     @Override
@@ -389,8 +388,6 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Orders> implement
                 || order.getStatus() > StatusConstants.Order.DELIVERY_IN_PROGRESS) {
             throw new BusinessException("仅待接单/已接单/派送中的订单可代取消");
         }
-        restoreStock(orderId);
-        voucherOrderService.restore(order.getVoucherOrderId());
         // 前驱是一组状态：CAS 用 IN 而非单值，并发流转时输掉的一方收到状态已变化
         boolean ok = lambdaUpdate()
                 .eq(Orders::getId, orderId)
@@ -407,6 +404,7 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Orders> implement
         if (!ok) {
             throw new BusinessException("订单状态已变化，请刷新后重试");
         }
+        restoreAfterCancel(order);
         auditRecorder.record(AuditConstants.ACTION_ORDER_ADMIN_CANCEL,
                 AuditConstants.TARGET_ORDER, orderId,
                 Map.of("from", order.getStatus()));
@@ -414,15 +412,25 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Orders> implement
 
     // ==================== 私有辅助 ====================
 
-    /** 取消的公共内核：回补库存 + 退券 + CAS 置取消态。用户取消 / 超时取消共用 */
-    private void cancelInternal(Orders order, String reason) {
+    /** 取消公共内核：CAS 抢取消权，成功后再回补；返回 false 表示状态已被并发流转。 */
+    private boolean cancelInternal(Orders order, String reason) {
+        try {
+            casTransition(order.getId(), StatusConstants.Order.PENDING_PAYMENT, upd -> upd
+                    .set(Orders::getStatus, StatusConstants.Order.CANCELLED)
+                    .set(Orders::getPayStatus, StatusConstants.Pay.REFUND)
+                    .set(Orders::getCancelTime, LocalDateTime.now())
+                    .set(Orders::getCancelReason, reason));
+        } catch (BusinessException e) {
+            return false;
+        }
+        restoreAfterCancel(order);
+        return true;
+    }
+
+    /** CAS 成功后回补库存与券。 */
+    private void restoreAfterCancel(Orders order) {
         restoreStock(order.getId());
         voucherOrderService.restore(order.getVoucherOrderId());
-        casTransition(order.getId(), StatusConstants.Order.PENDING_PAYMENT, upd -> upd
-                .set(Orders::getStatus, StatusConstants.Order.CANCELLED)
-                .set(Orders::getPayStatus, StatusConstants.Pay.REFUND)
-                .set(Orders::getCancelTime, LocalDateTime.now())
-                .set(Orders::getCancelReason, reason));
     }
 
     /**

@@ -1,5 +1,6 @@
 package com.smartlife.server.service;
 
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.smartlife.common.constant.RedisConstants;
 import com.smartlife.common.constant.StatusConstants;
 import com.smartlife.common.context.BaseContext;
@@ -9,19 +10,31 @@ import com.smartlife.common.util.RedisIdWorker;
 import com.smartlife.pojo.dto.OrdersSubmitDTO;
 import com.smartlife.pojo.dto.ShoppingCartDTO;
 import com.smartlife.pojo.entity.Dish;
+import com.smartlife.pojo.entity.OrderDetail;
 import com.smartlife.pojo.entity.Orders;
 import com.smartlife.pojo.entity.Voucher;
 import com.smartlife.pojo.entity.VoucherOrder;
 import com.smartlife.pojo.vo.OrderSubmitVO;
 import com.smartlife.pojo.vo.OrderVO;
+import com.smartlife.server.mapper.OrderDetailMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -58,6 +71,12 @@ class OrderServiceImplTest {
     private RedisIdWorker idWorker;
     @Autowired
     private StringRedisTemplate redis;
+    @Autowired
+    private OrderDetailMapper orderDetailMapper;
+    @Autowired
+    private PlatformTransactionManager transactionManager;
+    @Autowired
+    private JdbcTemplate jdbcTemplate;
 
     @AfterEach
     void cleanUp() {
@@ -289,6 +308,92 @@ class OrderServiceImplTest {
         orderService.pay(vo2.getId());
         orderService.timeoutCancel(vo2.getId());
         assertEquals(StatusConstants.Order.TO_BE_CONFIRMED, orderService.getById(vo2.getId()).getStatus());
+    }
+
+    /** 等超时取消事务因订单行锁进入 LOCK WAIT，确保竞态真的发生。 */
+    private boolean waitForLockWait(long timeoutMillis) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + timeoutMillis;
+        while (System.currentTimeMillis() < deadline) {
+            Integer waiting = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM performance_schema.data_lock_waits",
+                    Integer.class);
+            if (waiting != null && waiting > 0) {
+                return true;
+            }
+            Thread.sleep(20);
+        }
+        return false;
+    }
+
+    /** 复现超时取消与支付并发：CAS 失败时不得回补库存/券。 */
+    @Test
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    @DisplayName("超时取消与支付并发：CAS 失败不得回补库存/退券")
+    void timeoutCancelDoesNotRestoreWhenCasLoses() throws Exception {
+        loginAsUser();
+        int stockBefore = dishService.getById(RICE).getStock();
+        VoucherOrder claim = claimVoucher(1000, 500, SHOP_ID);
+        Long orderId = null;
+        ExecutorService paymentPool = Executors.newSingleThreadExecutor();
+        try {
+            addDish(RICE);
+            OrdersSubmitDTO dto = submitDto();
+            dto.setVoucherOrderId(claim.getId());
+            orderId = orderService.submit(dto).getId();
+            int stockAfterSubmit = dishService.getById(RICE).getStock();
+            assertEquals(stockBefore - 1, stockAfterSubmit);
+
+            Long lockedOrderId = orderId;
+            TransactionTemplate tx = new TransactionTemplate(transactionManager);
+            tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            CountDownLatch updated = new CountDownLatch(1);
+            Future<?> payment = paymentPool.submit(() -> tx.execute(status -> {
+                boolean ok = orderService.lambdaUpdate()
+                        .eq(Orders::getId, lockedOrderId)
+                        .eq(Orders::getStatus, StatusConstants.Order.PENDING_PAYMENT)
+                        .set(Orders::getStatus, StatusConstants.Order.TO_BE_CONFIRMED)
+                        .set(Orders::getPayStatus, StatusConstants.Pay.PAID)
+                        .update();
+                if (!ok) {
+                    throw new IllegalStateException("支付 CAS 未命中");
+                }
+                updated.countDown();
+                try {
+                    if (!waitForLockWait(5000)) {
+                        throw new IllegalStateException("超时取消未进入锁等待");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("等待锁中断", e);
+                }
+                return null;
+            }));
+            assertTrue(updated.await(5, TimeUnit.SECONDS), "支付事务未完成更新");
+
+            orderService.timeoutCancel(lockedOrderId);
+            payment.get(10, TimeUnit.SECONDS);
+
+            assertEquals(StatusConstants.Order.TO_BE_CONFIRMED,
+                    orderService.getById(lockedOrderId).getStatus(), "订单应保持已支付");
+            assertEquals(stockAfterSubmit, dishService.getById(RICE).getStock(),
+                    "CAS 失败后不应回补库存");
+            assertEquals(StatusConstants.VoucherOrder.USED,
+                    voucherOrderService.getById(claim.getId()).getStatus(),
+                    "CAS 失败后不应退券");
+        } finally {
+            paymentPool.shutdownNow();
+            paymentPool.awaitTermination(5, TimeUnit.SECONDS);
+            if (orderId != null) {
+                orderDetailMapper.delete(new LambdaQueryWrapper<OrderDetail>()
+                        .eq(OrderDetail::getOrderId, orderId));
+                orderService.removeById(orderId);
+                // 恢复用例开始前的库存，失败时也不能再叠加一次
+                dishService.lambdaUpdate().eq(Dish::getId, RICE)
+                        .set(Dish::getStock, stockBefore).update();
+            }
+            voucherOrderService.removeById(claim.getId());
+            voucherService.removeById(claim.getVoucherId());
+        }
     }
 
     @Test
