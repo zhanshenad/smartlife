@@ -18,6 +18,10 @@ public class OrdersSubmitDTO implements Serializable {
 
     private static final long serialVersionUID = 1L;
 
+    @NotBlank(message = "下单请求编号不能为空")
+    @Pattern(regexp = "[A-Za-z0-9_-]{1,64}", message = "下单请求编号格式不正确")
+    private String requestId;
+
     @NotNull(message = "店铺不能为空")
     @Positive(message = "店铺不能为空")
     private Long shopId;

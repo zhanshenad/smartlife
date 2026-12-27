@@ -33,11 +33,14 @@ import com.smartlife.server.service.IShoppingCartService;
 import com.smartlife.server.service.IDishService;
 import com.smartlife.server.service.IVoucherOrderService;
 import com.smartlife.server.service.AuditRecorder;
+import com.smartlife.server.service.OrderSubmissionException;
 import com.smartlife.server.websocket.WebSocketServer;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.BeanUtils;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -49,6 +52,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -65,6 +69,12 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Orders> implement
 
     /** 模拟支付方式固定记微信（tb_orders.pay_method=1） */
     private static final int PAY_METHOD_MOCK_WECHAT = 1;
+    private static final DefaultRedisScript<Long> RELEASE_SUBMIT_TOKEN = new DefaultRedisScript<>();
+
+    static {
+        RELEASE_SUBMIT_TOKEN.setLocation(new ClassPathResource("lua/unlock.lua"));
+        RELEASE_SUBMIT_TOKEN.setResultType(Long.class);
+    }
 
     private final IDishService dishService;
     private final ISetmealService setmealService;
@@ -106,20 +116,19 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Orders> implement
     public OrderSubmitVO submit(OrdersSubmitDTO dto) {
         Long userId = BaseContext.require().getId();
 
-        // 防重复提交：库存乐观锁只保证不超卖，不保证"一个用户只下这一单"——
-        // 双击的两个请求各生成一个订单号，在数据层面都是合法订单，只能在这里拦（§5.2.7 ⑤）。
+        // 短时间内限制同一个用户实际发起的建单操作。
         String submitTokenKey = RedisConstants.ORDER_SUBMIT_TOKEN_KEY + userId;
-        if (!Boolean.TRUE.equals(redis.opsForValue().setIfAbsent(submitTokenKey, "1",
+        String submitToken = UUID.randomUUID().toString();
+        if (!Boolean.TRUE.equals(redis.opsForValue().setIfAbsent(submitTokenKey, submitToken,
                 RedisConstants.ORDER_SUBMIT_TOKEN_TTL_SECONDS, TimeUnit.SECONDS))) {
-            throw new BusinessException("请勿重复提交");
+            throw new OrderSubmissionException(OrderSubmissionException.Reason.RETRYABLE, "请勿重复提交");
         }
-        // token 是 Redis 写，不参与数据库事务，回滚不会撤销它；业务失败时手动释放，
-        // 让用户改完购物车能立刻重试，不用白等 5 秒
+        // 确认回滚后只释放自己的 token，避免删掉键过期后其他请求取得的新 token。
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
             public void afterCompletion(int status) {
-                if (status != TransactionSynchronization.STATUS_COMMITTED) {
-                    redis.delete(submitTokenKey);
+                if (status == TransactionSynchronization.STATUS_ROLLED_BACK) {
+                    redis.execute(RELEASE_SUBMIT_TOKEN, List.of(submitTokenKey), submitToken);
                 }
             }
         });
@@ -204,7 +213,7 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Orders> implement
         shoppingCartService.cleanMine();
 
         // 事务提交后才发延迟消息：回滚了就不发，避免"订单没落库、超时消息先到期"的幻影取消。
-        // 这里不加同步确认——afterCommit 里没有请求线程可等，丢了有每分钟兜底扫表自愈
+        // 投递失败由每分钟扫表兜底。
         Long orderId = order.getId();
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
@@ -215,10 +224,7 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Orders> implement
         });
 
         OrderSubmitVO vo = new OrderSubmitVO();
-        vo.setId(order.getId());
-        vo.setNumber(order.getNumber());
-        vo.setAmount(amount);
-        vo.setPayAmount(amount - discount);
+        BeanUtils.copyProperties(order, vo);
         return vo;
     }
 

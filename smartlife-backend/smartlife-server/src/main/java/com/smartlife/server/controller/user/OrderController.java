@@ -6,6 +6,8 @@ import com.smartlife.pojo.dto.OrdersSubmitDTO;
 import com.smartlife.pojo.vo.OrderSubmitVO;
 import com.smartlife.pojo.vo.OrderVO;
 import com.smartlife.server.service.IOrderService;
+import com.smartlife.server.service.OrderSubmissionException;
+import com.smartlife.server.service.OrderSubmissionService;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Positive;
 import org.springframework.validation.annotation.Validated;
@@ -27,14 +29,20 @@ import org.springframework.web.bind.annotation.RestController;
 public class OrderController {
 
     private final IOrderService orderService;
+    private final OrderSubmissionService orderSubmissionService;
 
-    public OrderController(IOrderService orderService) {
+    public OrderController(IOrderService orderService, OrderSubmissionService orderSubmissionService) {
         this.orderService = orderService;
+        this.orderSubmissionService = orderSubmissionService;
     }
 
     @PostMapping("/submit")
     public Result<OrderSubmitVO> submit(@RequestBody @Valid OrdersSubmitDTO dto) {
-        return Result.ok(orderService.submit(dto));
+        try {
+            return Result.ok(orderSubmissionService.submit(dto));
+        } catch (OrderSubmissionException e) {
+            return Result.build(e.getCode(), e.getMessage(), null);
+        }
     }
 
     /** 模拟支付：待支付 → 待接单 */
